@@ -1,8 +1,9 @@
 // 수행평가 시험지 분석 서버 (Cloudflare Worker)
 // 필요한 설정 (Cloudflare 대시보드 > Worker > 설정 > 변수 및 비밀):
 //   ANTHROPIC_API_KEY  (비밀)  Anthropic 콘솔에서 발급한 키
-//   FIREBASE_PROJECT_ID        Firebase 프로젝트 ID
-//   ALLOWED_ORIGINS            앱 주소, 예: https://hongs-sudo.github.io
+//   FIREBASE_PROJECT_ID        Firebase 프로젝트 ID. 쉼표로 여러 개 가능 (HUB로 옮기는 동안: sudo-suhaeng,mathlibrary-hub)
+//   ALLOWED_ORIGINS            앱 주소. 쉼표로 여러 개 가능 (예: https://hongs-sudo.github.io,https://mathlibrary-hub.web.app)
+//   HUB_PROJECT_ID (선택)      수학도서관HUB 프로젝트 ID. 기본 mathlibrary-hub — 이 프로젝트로 로그인한 요청은 HUB 구성원(members)인지 확인
 //   OWNER_EMAILS               원장 이메일 (쉼표로 여러 개)
 //   MODEL (선택)               기본 claude-sonnet-5-5
 //   ID_MODEL (선택)            일괄 올리기 쪽 읽기용 모델, 기본은 MODEL과 같음
@@ -60,7 +61,8 @@ async function getKeys() {
   const j = await r.json(); jwksCache = { at: Date.now(), keys: j.keys || [] }; return jwksCache.keys;
 }
 const b64url = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(s.length / 4) * 4, "=")), c => c.charCodeAt(0));
-async function verifyFirebaseToken(token, projectId) {
+async function verifyFirebaseToken(token, projectIds) {
+  const ids = String(projectIds || "").split(",").map(s => s.trim()).filter(Boolean);
   const [h, p, sig] = token.split(".");
   if (!h || !p || !sig) throw new Error("bad token");
   const header = JSON.parse(new TextDecoder().decode(b64url(h)));
@@ -70,13 +72,21 @@ async function verifyFirebaseToken(token, projectId) {
   const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
   const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64url(sig), new TextEncoder().encode(`${h}.${p}`));
   const now = Date.now() / 1000;
-  if (!ok || payload.aud !== projectId || payload.iss !== `https://securetoken.google.com/${projectId}` || payload.exp < now || !payload.email || payload.email_verified !== true) throw new Error("invalid");
-  return { email: String(payload.email).toLowerCase(), uid: payload.sub };
+  const projectId = payload.aud;   // [HUB] 허용한 프로젝트 가운데 하나의 로그인 표여야 한다
+  if (!ok || !ids.includes(projectId) || payload.iss !== `https://securetoken.google.com/${projectId}` || payload.exp < now || !payload.email || payload.email_verified !== true) throw new Error("invalid");
+  return { email: String(payload.email).toLowerCase(), uid: payload.sub, projectId };
 }
 async function isTeacher(user, token, env) {
   const owners = (env.OWNER_EMAILS || "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
   if (owners.includes(user.email)) return true;
-  const r = await fetch(`https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents/teachers/${encodeURIComponent(user.email)}`, { headers: { Authorization: "Bearer " + token } });
+  // [HUB] HUB로 로그인한 요청 : HUB 구성원(members)이고, 쉬는 계정 · 상담실 · 조교가 아니어야 한다
+  if (user.projectId === (env.HUB_PROJECT_ID || "mathlibrary-hub")) {
+    const m = await fetch(`https://firestore.googleapis.com/v1/projects/${user.projectId}/databases/(default)/documents/members/${encodeURIComponent(user.email)}`, { headers: { Authorization: "Bearer " + token } });
+    if (!m.ok) return false;
+    const f = (await m.json()).fields || {};
+    return f.active?.booleanValue !== false && !["counsel", "ta"].includes(f.role?.stringValue || "");
+  }
+  const r = await fetch(`https://firestore.googleapis.com/v1/projects/${user.projectId}/databases/(default)/documents/teachers/${encodeURIComponent(user.email)}`, { headers: { Authorization: "Bearer " + token } });
   if (!r.ok) return false;
   const d = await r.json();
   return d.fields?.active?.booleanValue === true;
