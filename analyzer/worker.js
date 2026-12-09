@@ -1,4 +1,4 @@
-// 수행평가 시험지 분석 서버 (Cloudflare Worker)
+// 수행평가 시험지 분석 서버 (Cloudflare Worker) 1209
 // 필요한 설정 (Cloudflare 대시보드 > Worker > 설정 > 변수 및 비밀):
 //   ANTHROPIC_API_KEY  (비밀)  Anthropic 콘솔에서 발급한 키
 //   FIREBASE_PROJECT_ID        Firebase 프로젝트 ID. 쉼표로 여러 개 가능 (HUB로 옮기는 동안: sudo-suhaeng,mathlibrary-hub)
