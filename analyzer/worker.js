@@ -1,4 +1,4 @@
-// 수행평가 시험지 분석 서버 (Cloudflare Worker) 1209
+// 수행평가 시험지 분석 서버 (Cloudflare Worker)
 // 필요한 설정 (Cloudflare 대시보드 > Worker > 설정 > 변수 및 비밀):
 //   ANTHROPIC_API_KEY  (비밀)  Anthropic 콘솔에서 발급한 키
 //   FIREBASE_PROJECT_ID        Firebase 프로젝트 ID. 쉼표로 여러 개 가능 (HUB로 옮기는 동안: sudo-suhaeng,mathlibrary-hub)
@@ -7,6 +7,7 @@
 //   OWNER_EMAILS               원장 이메일 (쉼표로 여러 개)
 //   MODEL (선택)               기본 claude-sonnet-5-5
 //   ID_MODEL (선택)            일괄 올리기 쪽 읽기용 모델, 기본은 MODEL과 같음
+//   PLANNER_MODEL (선택)       수도플래너 사진 읽기용 모델, 기본은 MODEL과 같음   ← [플래너] /planner/read
 
 const ERROR_TYPES = ["개념 이해", "조건 해석", "계산 실수", "풀이 과정 서술", "미응답"];
 
@@ -35,6 +36,16 @@ export default {
     let user;
     try { user = await verifyFirebaseToken(token, env.FIREBASE_PROJECT_ID); }
     catch (e) { return json({ error: "로그인이 만료되었습니다. 다시 로그인해 주세요." }, 401); }
+    // [플래너] 수도플래너 사진 읽기 : HUB로 로그인했고 플래너를 쓸 수 있는 계정(원장 · 부원장 · 팀장 · 코치)만.
+    //   코치는 HUB 구성원이 아닐 수 있어, 아래 선생님 확인보다 먼저 따로 확인한다.
+    if (url.pathname === "/planner/read") {
+      if (!(await isPlannerCoach(user, token, env))) return json({ error: "플래너를 쓸 수 있는 계정이 아닙니다." }, 403);
+      if (!env.ANTHROPIC_API_KEY) return json({ error: "분석 서버에 API 키가 설정되지 않았습니다." }, 500);
+      let pb;
+      try { pb = await req.json(); } catch (e) { return json({ error: "요청 형식이 올바르지 않습니다." }, 400); }
+      try { return json(await plannerRead(pb, env)); }
+      catch (e) { return json({ error: e.message || "사진을 읽는 중 오류가 났습니다." }, 502); }
+    }
     if (!(await isTeacher(user, token, env))) return json({ error: "등록된 선생님만 분석을 쓸 수 있습니다." }, 403);
     if (!env.ANTHROPIC_API_KEY) return json({ error: "분석 서버에 API 키가 설정되지 않았습니다." }, 500);
 
@@ -90,6 +101,64 @@ async function isTeacher(user, token, env) {
   if (!r.ok) return false;
   const d = await r.json();
   return d.fields?.active?.booleanValue === true;
+}
+
+/* ---------------- [플래너] 수도플래너 사진 읽기 ---------------- */
+// 플래너를 쓸 수 있는 계정인지는 HUB 저장소 규칙에 맡긴다 : 그 사람의 로그인으로 플래너 명단 문서를 읽어 봐서 막히지 않으면 통과
+async function isPlannerCoach(user, token, env) {
+  const hub = env.HUB_PROJECT_ID || "mathlibrary-hub";
+  if (user.projectId !== hub) return false;
+  const owners = (env.OWNER_EMAILS || "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+  if (owners.includes(user.email)) return true;
+  const r = await fetch(`https://firestore.googleapis.com/v1/projects/${hub}/databases/(default)/documents/apps/planner/entries/roster`, { headers: { Authorization: "Bearer " + token } });
+  return r.status === 200 || r.status === 404;   // 404 = 읽을 권한은 있는데 아직 명단이 없음
+}
+const PLANNER_TOOL = {
+  name: "record_planner",
+  description: "손으로 쓴 주간 학습플래너 사진에서 읽은 내용을 기록한다.",
+  input_schema: {
+    type: "object",
+    properties: {
+      student: { type: ["string", "null"], description: "표 위쪽 이름 칸의 손글씨. 없거나 못 읽으면 null" },
+      weekStart: { type: ["string", "null"], description: "주 시작일(토요일) 칸. YYYY-MM-DD 또는 M/D. 없으면 표 안에서 보이는 가장 빠른 날짜, 그것도 없으면 null" },
+      entries: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            day: { type: "string", enum: ["토", "일", "월", "화", "수", "목", "금"] },
+            subject: { type: "string" },
+            minutes: { type: ["number", "null"], description: "분 단위. 1시간 30분은 90" },
+            content: { type: "string" },
+            achievement: { type: ["number", "null"], description: "달성률 0~100. % 기호 없이" }
+          },
+          required: ["day"]
+        }
+      }
+    },
+    required: ["entries"]
+  }
+};
+async function plannerRead(b, env) {
+  const img = b && b.image;
+  if (!img || typeof img.b64 !== "string" || !/^image\/(jpeg|png|webp|gif)$/.test(String(img.mime || ""))) throw new Error("사진 형식을 읽을 수 없습니다.");
+  if (img.b64.length > 7000000) throw new Error("사진이 너무 큽니다. 다시 찍어 주세요.");
+  const text = [
+    "이 사진은 한국 학원 학생이 손으로 작성한 주간 학습플래너입니다.",
+    "읽은 내용을 record_planner 도구로 기록하세요.",
+    "",
+    "규칙:",
+    "- student 는 표 위쪽 이름 칸의 손글씨입니다. 없거나 못 읽으면 null.",
+    "- weekStart 는 주 시작일(토요일) 칸입니다. 없으면 표 안에서 보이는 날짜 중 가장 빠른 것을 적으세요. 그것도 없으면 null.",
+    "- day 는 반드시 토,일,월,화,수,목,금 중 하나의 한 글자입니다.",
+    "- minutes 는 분 단위 숫자입니다. 1시간 30분은 90 으로 바꾸세요. 모르면 null.",
+    "- achievement 는 달성률(%)입니다. 적힌 숫자를 그대로 0~100 사이 숫자로 적으세요. 없으면 null.",
+    "- 비어 있는 칸이나 읽을 수 없는 행은 건너뛰세요.",
+    "- 확신이 없으면 추측하지 말고 해당 항목을 빼세요."
+  ].join("\n");
+  const content = [{ type: "image", source: { type: "base64", media_type: img.mime, data: img.b64 } }, { type: "text", text }];
+  const r = await claude(env, { max_tokens: 3000, tools: [PLANNER_TOOL], messages: [{ role: "user", content }] }, "record_planner", env.PLANNER_MODEL || env.MODEL);
+  return { student: r.student || null, weekStart: r.weekStart || null, entries: Array.isArray(r.entries) ? r.entries : [], model: r.model };
 }
 
 /* ---------------- Claude 호출 ---------------- */
