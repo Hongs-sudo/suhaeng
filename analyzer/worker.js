@@ -7,6 +7,7 @@
 //   OWNER_EMAILS               원장 이메일 (쉼표로 여러 개)
 //   MODEL (선택)               기본 claude-sonnet-5-5
 //   ID_MODEL (선택)            일괄 올리기 쪽 읽기용 모델, 기본은 MODEL과 같음
+//   CONSULT_MODEL (선택)       HUB 상담 기록 정리용 모델, 기본은 MODEL과 같음   ← [상담] /consult/summary
 //   PLANNER_MODEL (선택)       수도플래너 사진 읽기용 모델, 기본은 MODEL과 같음   ← [플래너] /planner/read
 
 const ERROR_TYPES = ["개념 이해", "조건 해석", "계산 실수", "풀이 과정 서술", "미응답"];
@@ -45,6 +46,15 @@ export default {
       try { pb = await req.json(); } catch (e) { return json({ error: "요청 형식이 올바르지 않습니다." }, 400); }
       try { return json(await plannerRead(pb, env)); }
       catch (e) { return json({ error: e.message || "사진을 읽는 중 오류가 났습니다." }, 502); }
+    }
+    // [상담] HUB 상담 기록 정리 : HUB 구성원(선생님 · 관리자 · 상담실)이면 쓸 수 있다. 조교 · 쉬는 계정은 안 된다.
+    if (url.pathname === "/consult/summary") {
+      if (!(await isHubMember(user, token, env))) return json({ error: "HUB에 등록된 계정만 쓸 수 있습니다." }, 403);
+      if (!env.ANTHROPIC_API_KEY) return json({ error: "분석 서버에 API 키가 설정되지 않았습니다." }, 500);
+      let cb;
+      try { cb = await req.json(); } catch (e) { return json({ error: "요청 형식이 올바르지 않습니다." }, 400); }
+      try { return json(await consultSummary(cb, env)); }
+      catch (e) { return json({ error: e.message || "상담 내용을 정리하는 중 오류가 났습니다." }, 502); }
     }
     if (!(await isTeacher(user, token, env))) return json({ error: "등록된 선생님만 분석을 쓸 수 있습니다." }, 403);
     if (!env.ANTHROPIC_API_KEY) return json({ error: "분석 서버에 API 키가 설정되지 않았습니다." }, 500);
@@ -159,6 +169,68 @@ async function plannerRead(b, env) {
   const content = [{ type: "image", source: { type: "base64", media_type: img.mime, data: img.b64 } }, { type: "text", text }];
   const r = await claude(env, { max_tokens: 3000, tools: [PLANNER_TOOL], messages: [{ role: "user", content }] }, "record_planner", env.PLANNER_MODEL || env.MODEL);
   return { student: r.student || null, weekStart: r.weekStart || null, entries: Array.isArray(r.entries) ? r.entries : [], model: r.model };
+}
+
+/* ---------------- [상담] HUB 상담 기록 정리 ---------------- */
+async function isHubMember(user, token, env) {
+  const hub = env.HUB_PROJECT_ID || "mathlibrary-hub";
+  if (user.projectId !== hub) return false;
+  const owners = (env.OWNER_EMAILS || "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+  if (owners.includes(user.email)) return true;
+  const m = await fetch(`https://firestore.googleapis.com/v1/projects/${hub}/databases/(default)/documents/members/${encodeURIComponent(user.email)}`, { headers: { Authorization: "Bearer " + token } });
+  if (!m.ok) return false;
+  const f = (await m.json()).fields || {};
+  return f.active?.booleanValue !== false && (f.role?.stringValue || "") !== "ta";
+}
+const CONSULT_TAGS = ["학습·진도", "성적·시험", "태도·생활", "학부모 요청", "진로·진학", "칭찬·성과", "퇴원 위험 신호"];
+const CONSULT_TOOL = {
+  name: "record_consult",
+  description: "학원 선생님이 적은 학부모 상담 기록을 정리한 결과를 기록한다.",
+  input_schema: {
+    type: "object",
+    properties: {
+      summary: { type: "string", description: "상담의 핵심을 한두 문장으로. 적힌 내용만 쓰고 추측하지 않는다." },
+      tags: { type: "array", items: { type: "string", enum: CONSULT_TAGS }, description: "상담에서 실제로 다룬 주제만 고른다" },
+      risk: { type: "string", enum: ["없음", "주의", "높음"], description: "퇴원 · 휴원 가능성을 내비친 말이나 강한 불만이 적혀 있을 때만 주의 또는 높음" },
+      followups: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            task: { type: "string", description: "해야 할 일 한 가지를 짧은 문장으로" },
+            who: { type: "string", enum: ["담임", "상담실", "원장"], description: "수업 · 학습 · 학부모 연락은 담임, 일정 · 결제 · 보강 · 반 이동 · 서류는 상담실, 원장 면담이나 결정이 필요한 일은 원장" },
+            due: { type: "string", description: "YYYY-MM-DD. 기록에 날짜나 기한이 적혀 있으면 그 날짜, 없으면 빈 문자열" }
+          },
+          required: ["task", "who", "due"]
+        }
+      }
+    },
+    required: ["summary", "tags", "risk", "followups"]
+  }
+};
+async function consultSummary(b, env) {
+  const cut = v => String(v || "").slice(0, 2000);
+  const parts = [["진도 · 학습 상황", b.prog], ["학부모 요청", b.req], ["안내한 내용", b.info], ["다음 할 일", b.next]].filter(x => String(x[1] || "").trim());
+  if (!parts.length) throw new Error("정리할 상담 내용이 없습니다.");
+  const text = [
+    "수학 학원 선생님이 학부모 상담 뒤에 남긴 기록입니다. 학생 이름은 '학생'으로 가려져 있습니다.",
+    "기록에 적힌 내용만 가지고 정리하세요. 적혀 있지 않은 사실, 점수, 날짜는 만들지 않습니다.",
+    "후속 조치는 상담 뒤에 실제로 챙겨야 할 일만 뽑습니다. 이미 끝난 일이나 일반적인 다짐은 넣지 않습니다. 챙길 일이 없으면 빈 목록으로 둡니다.",
+    "결과는 record_consult 도구로 기록하세요.",
+    "",
+    "오늘 날짜: " + cut(b.today).slice(0, 10),
+    "상담 날짜: " + cut(b.date).slice(0, 10) + (b.how ? " · 방법: " + cut(b.how).slice(0, 20) : ""),
+    "",
+    ...parts.map(x => "[" + x[0] + "]\n" + cut(x[1]))
+  ].join("\n");
+  const r = await claude(env, { max_tokens: 1200, tools: [CONSULT_TOOL], messages: [{ role: "user", content: text }] }, "record_consult", env.CONSULT_MODEL || env.MODEL);
+  return {
+    summary: String(r.summary || ""),
+    tags: Array.isArray(r.tags) ? r.tags.filter(t => CONSULT_TAGS.includes(t)) : [],
+    risk: ["없음", "주의", "높음"].includes(r.risk) ? r.risk : "없음",
+    followups: Array.isArray(r.followups) ? r.followups.slice(0, 6).map(f => ({ task: String(f.task || ""), who: ["담임", "상담실", "원장"].includes(f.who) ? f.who : "담임", due: /^\d{4}-\d{2}-\d{2}$/.test(String(f.due || "")) ? f.due : "" })).filter(f => f.task) : [],
+    model: r.model
+  };
 }
 
 /* ---------------- Claude 호출 ---------------- */
